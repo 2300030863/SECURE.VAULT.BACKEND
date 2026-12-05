@@ -384,37 +384,42 @@ async function sendVerificationEmail(email, otpCode, verifyUrl = "", expiryMinut
             </div>
 
             <p style="margin:0 0 20px;font-size:14px;line-height:1.6;color:#d4d4d8;text-align:center;">
-              Please verify your email address <strong>${email}</strong> to activate your DocQevrilo account. Enter the 6-digit OTP code below or click the direct verification button.
+              Please verify your email address <strong>${email}</strong> to activate your DocQevrilo account. Click <strong>Verify Email</strong> below to continue automatically, or copy the 6-digit OTP code as a fallback.
             </p>
-
-            <!-- OTP Box -->
-            <div style="text-align:center;margin:24px 0;background:#09090b;padding:22px;border-radius:14px;border:1px solid #3f3f46;box-shadow:inset 0 2px 6px rgba(0,0,0,0.5);">
-              <p style="margin:0 0 6px;font-size:11px;color:#a1a1aa;text-transform:uppercase;letter-spacing:1.5px;font-weight:600;">Your 6-Digit Verification Code</p>
-              <div style="font-size:38px;font-weight:800;letter-spacing:10px;color:#ef4444;font-family:monospace;">
-                ${otpCode}
-              </div>
-              <p style="margin:8px 0 0;font-size:12px;color:#71717a;">Expires in ${expiryMinutes} minutes</p>
-            </div>
 
             ${verifyUrl
         ? `
             <!-- 1-Click Verification Button -->
-            <div style="text-align:center;margin:26px 0 20px;">
-              <a href="${verifyUrl}" style="display:inline-block;padding:14px 32px;background:#dc2626;color:#ffffff;text-decoration:none;border-radius:10px;font-weight:700;font-size:15px;letter-spacing:0.3px;box-shadow:0 4px 16px rgba(220,38,38,0.45);">
-                👉 Verify Email &amp; Auto-Fill OTP
+            <div style="text-align:center;margin:22px 0 24px;">
+              <a href="${verifyUrl}" style="display:inline-block;padding:14px 36px;background:#dc2626;color:#ffffff;text-decoration:none;border-radius:10px;font-weight:700;font-size:15px;letter-spacing:0.3px;box-shadow:0 4px 16px rgba(220,38,38,0.45);">
+                ✓ Verify Email
               </a>
             </div>
+            `
+        : ""
+      }
 
+            <!-- OTP Box -->
+            <div style="text-align:center;margin:20px 0;background:#09090b;padding:22px;border-radius:14px;border:1px solid #3f3f46;box-shadow:inset 0 2px 6px rgba(0,0,0,0.5);">
+              <p style="margin:0 0 6px;font-size:11px;color:#a1a1aa;text-transform:uppercase;letter-spacing:1.5px;font-weight:600;">Fallback 6-Digit Verification Code (Copy &amp; Paste)</p>
+              <div style="font-size:38px;font-weight:800;letter-spacing:10px;color:#ef4444;font-family:monospace;user-select:all;">
+                ${otpCode}
+              </div>
+              <p style="margin:8px 0 0;font-size:12px;color:#71717a;">Copy this 6-digit code if you open the OTP verification screen instead. Expires in ${expiryMinutes} minutes.</p>
+            </div>
+
+            ${verifyUrl
+        ? `
             <!-- Copyable Link Container -->
             <div style="margin:22px 0 16px;background:#0c0c0e;border:1px solid #27272a;border-radius:10px;padding:16px;">
               <p style="margin:0 0 8px;font-size:12px;font-weight:600;color:#d4d4d8;">
-                🔗 Or copy &amp; paste this direct verification link into your browser:
+                🔗 Or copy &amp; paste this secure verification link into your browser:
               </p>
               <div style="font-size:12px;color:#f87171;word-break:break-all;background:#18181b;padding:12px;border-radius:6px;border:1px solid #27272a;font-family:monospace;line-height:1.4;">
                 ${verifyUrl}
               </div>
               <p style="margin:8px 0 0;font-size:11px;color:#a1a1aa;">
-                Opening this link automatically pre-fills your email and OTP code.
+                This single-use link verifies your email and takes you directly to Step 3 to complete registration.
               </p>
             </div>
             `

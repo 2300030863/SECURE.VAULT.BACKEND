@@ -252,13 +252,19 @@ async function initDatabase() {
           email VARCHAR(255) NOT NULL,
           purpose VARCHAR(40) NOT NULL,
           otp_hash CHAR(64) NOT NULL,
+          link_token_hash CHAR(64) NULL,
+          full_name VARCHAR(255) NULL,
           expires_at DATETIME NOT NULL,
           used_at DATETIME NULL,
           created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
           INDEX idx_account_otp_lookup (user_id, purpose, used_at),
-          INDEX idx_account_otp_expiry (expires_at)
+          INDEX idx_account_otp_expiry (expires_at),
+          INDEX idx_account_link_token (link_token_hash)
         );
       `);
+      await safeAddColumn(pool, "account_otp_tokens", "link_token_hash", "CHAR(64) NULL");
+      await safeAddColumn(pool, "account_otp_tokens", "full_name", "VARCHAR(255) NULL");
+      await safeAddIndex(pool, "account_otp_tokens", "idx_account_link_token", "(link_token_hash)");
 
       // 2. Documents Table (Metadata for Backblaze B2 objects)
       // Plain-text access codes are NEVER stored here; only access_code_hash is used for lookups.

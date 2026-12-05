@@ -743,10 +743,68 @@ app.post("/api/auth/resend-verification", accessLimiter, async (req, res) => {
   }
 });
 
-// Inline Pre-Registration Email OTP: Send
+function signEmailVerificationProof(email, fullName = "") {
+  return jwt.sign(
+    {
+      purpose: "email_verified_reg",
+      email: String(email).trim().toLowerCase(),
+      fullName: String(fullName || "").trim().slice(0, 120),
+      jti: crypto.randomUUID(),
+    },
+    effectiveJwtSecret,
+    { expiresIn: "15m" }
+  );
+}
+
+async function verifyEmailVerificationProof(token, expectedEmail = null) {
+  if (!token || typeof token !== "string") return null;
+  try {
+    const decoded = jwt.verify(token.trim(), effectiveJwtSecret);
+    if (!decoded || decoded.purpose !== "email_verified_reg" || !decoded.email || !decoded.jti) {
+      return null;
+    }
+    if (expectedEmail && decoded.email !== String(expectedEmail).trim().toLowerCase()) {
+      return null;
+    }
+    if (await isJtiRevoked(decoded.jti)) {
+      return null;
+    }
+    return decoded;
+  } catch (_) {
+    return null;
+  }
+}
+
+function getSafeBackendOrigin(req) {
+  if (process.env.BACKEND_PUBLIC_URL) {
+    return String(process.env.BACKEND_PUBLIC_URL).trim().replace(/\/+$/, "");
+  }
+  const proto = (req.headers["x-forwarded-proto"] || req.protocol || "http").split(",")[0].trim();
+  const host = (req.headers["x-forwarded-host"] || req.get("host") || `localhost:${PORT}`).split(",")[0].trim();
+  return `${proto}://${host}`;
+}
+
+function isAllowedRedirectOrigin(originUrl) {
+  try {
+    const parsed = new URL(originUrl);
+    if (
+      parsed.hostname.endsWith(".vercel.app") ||
+      parsed.hostname === "localhost" ||
+      parsed.hostname === "127.0.0.1"
+    ) {
+      return true;
+    }
+    return configuredOrigins.includes(parsed.origin);
+  } catch (_) {
+    return false;
+  }
+}
+
+// Inline Pre-Registration Email OTP & One-Click Link: Send
 app.post("/api/auth/send-email-otp", async (req, res) => {
   try {
     const email = typeof req.body.email === "string" ? req.body.email.trim().toLowerCase() : "";
+    const fullName = typeof req.body.fullName === "string" ? req.body.fullName.trim().slice(0, 120) : "";
     if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
       return res.status(400).json({ error: "Please enter a valid email address." });
     }
@@ -767,8 +825,11 @@ app.post("/api/auth/send-email-otp", async (req, res) => {
     }
 
     const otpCode = createOtpCode();
+    const linkToken = crypto.randomBytes(32).toString("hex");
+    const linkTokenHash = hashOtpCode(linkToken);
     const expiresTimestamp = Date.now() + 10 * 60 * 1000;
     const expiresAt = new Date(expiresTimestamp).toISOString().slice(0, 19).replace("T", " ");
+    const frontendUrl = getFrontendUrl(req);
 
     const pool = await db.getPool();
     if (pool) {
@@ -777,26 +838,34 @@ app.post("/api/auth/send-email-otp", async (req, res) => {
         [email]
       );
       await db.execute(
-        "INSERT INTO account_otp_tokens (user_id, email, purpose, otp_hash, expires_at) VALUES (?, ?, ?, ?, ?)",
-        [existingUser ? existingUser.id : 0, email, "email_verification", hashOtpCode(otpCode), expiresAt]
+        "INSERT INTO account_otp_tokens (user_id, email, purpose, otp_hash, link_token_hash, full_name, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        [existingUser ? existingUser.id : 0, email, "email_verification", hashOtpCode(otpCode), linkTokenHash, fullName || null, expiresAt]
       );
     } else {
       accountOtpMemory.set(`reg:${email}:email_verification`, {
+        email,
+        fullName,
+        frontendUrl,
         hash: hashOtpCode(otpCode),
+        linkTokenHash,
+        expiresAt: expiresTimestamp,
+      });
+      accountOtpMemory.set(`reg_link:${linkTokenHash}`, {
+        email,
+        fullName,
+        frontendUrl,
         expiresAt: expiresTimestamp,
       });
     }
 
-    const frontendUrl = getFrontendUrl(req);
-    const verifyUrl = new URL("/register", frontendUrl);
-    verifyUrl.searchParams.set("email", email);
-    verifyUrl.searchParams.set("otp", otpCode);
-    verifyUrl.searchParams.set("exp", String(expiresTimestamp));
+    const backendOrigin = getSafeBackendOrigin(req);
+    const verifyUrl = new URL("/api/auth/verify-email-link", backendOrigin);
+    verifyUrl.searchParams.set("token", linkToken);
+    if (isAllowedRedirectOrigin(frontendUrl)) {
+      verifyUrl.searchParams.set("redirect", frontendUrl);
+    }
 
-    console.log(`\n======================================================`);
-    console.log(`[INLINE REGISTRATION OTP] Verification OTP dispatched for ${email} (Expires in 10m)`);
-    console.log(`🔗 [VERIFY LINK] ${verifyUrl.toString()}`);
-    console.log(`======================================================\n`);
+    console.log(`[INLINE REGISTRATION] Verification OTP & one-click link dispatched for ${email} (Expires in 10m)`);
 
     let emailSent = false;
     let emailErrorMsg = "";
@@ -811,24 +880,6 @@ app.post("/api/auth/send-email-otp", async (req, res) => {
 
     if (!emailSent) {
       const isBrevoIpBlocked = emailErrorMsg.includes("authorised_ips");
-      const isLocalDev = process.env.NODE_ENV !== "production" && !process.env.RENDER;
-
-      if (isLocalDev) {
-        console.log(`ℹ️ [DEV FALLBACK] Allowing OTP verification in dev mode even though Brevo email delivery failed.`);
-        return res.json({
-          success: true,
-          emailSent: false,
-          devOtp: otpCode,
-          email,
-          expiresInMinutes: 10,
-          expiresTimestamp,
-          message: isBrevoIpBlocked
-            ? `Brevo IP authorization needed (IP blocked). For testing, your OTP code is: ${otpCode} (also check backend terminal).`
-            : `Email delivery issue. For testing, your OTP code is: ${otpCode} (also check backend terminal).`,
-          attemptsRemaining: rateLimitCheck.attemptsRemaining,
-        });
-      }
-
       return res.status(502).json({
         error: isBrevoIpBlocked
           ? "Brevo IP authorization needed: add your server IP in https://app.brevo.com/security/authorised_ips"
@@ -839,19 +890,96 @@ app.post("/api/auth/send-email-otp", async (req, res) => {
     return res.json({
       success: true,
       emailSent: true,
-      message: `A 6-digit verification code has been sent to ${email}.`,
+      message: `Verification email sent to ${email}. Click "Verify Email" in the email or enter the 6-digit OTP below.`,
       email,
       expiresInMinutes: 10,
       expiresTimestamp,
       attemptsRemaining: rateLimitCheck.attemptsRemaining,
     });
   } catch (err) {
-    console.error("[Send Email OTP Error]", err);
+    console.error("[Send Email OTP Error]", err.message);
     return res.status(500).json({ error: "Failed to send verification code." });
   }
 });
 
-// Inline Pre-Registration Email OTP: Verify
+// One-Click Email Verification Link Handler (validates token, consumes single-use, redirects to Step 3)
+app.get("/api/auth/verify-email-link", async (req, res) => {
+  const rawRedirect = typeof req.query.redirect === "string" ? req.query.redirect.trim() : "";
+  const fallbackFrontend = getFrontendUrl(req);
+  const targetOrigin = isAllowedRedirectOrigin(rawRedirect) ? rawRedirect.replace(/\/+$/, "") : fallbackFrontend;
+
+  try {
+    const token = typeof req.query.token === "string" ? req.query.token.trim() : "";
+    if (!/^[a-f0-9]{64}$/i.test(token)) {
+      return res.redirect(302, `${targetOrigin}/register?verifyError=invalid`);
+    }
+
+    const tokenHash = hashOtpCode(token);
+    const pool = await db.getPool();
+    let verifiedEmail = null;
+    let verifiedName = "";
+
+    if (pool) {
+      const [rows] = await db.execute(
+        `SELECT id, email, full_name FROM account_otp_tokens
+         WHERE purpose = 'email_verification' AND link_token_hash = ?
+           AND used_at IS NULL AND expires_at > UTC_TIMESTAMP()
+         ORDER BY id DESC LIMIT 1`,
+        [tokenHash]
+      );
+      if (rows && rows.length > 0) {
+        const [upd] = await db.execute(
+          "UPDATE account_otp_tokens SET used_at = UTC_TIMESTAMP() WHERE id = ? AND used_at IS NULL",
+          [rows[0].id]
+        );
+        if (upd && upd.affectedRows > 0) {
+          verifiedEmail = String(rows[0].email).trim().toLowerCase();
+          verifiedName = rows[0].full_name || "";
+        }
+      }
+    } else {
+      const memKey = `reg_link:${tokenHash}`;
+      const rec = accountOtpMemory.get(memKey);
+      if (rec && rec.expiresAt > Date.now()) {
+        accountOtpMemory.delete(memKey);
+        accountOtpMemory.delete(`reg:${rec.email}:email_verification`);
+        verifiedEmail = rec.email;
+        verifiedName = rec.fullName || "";
+      }
+    }
+
+    if (!verifiedEmail) {
+      return res.redirect(302, `${targetOrigin}/register?verifyError=expired`);
+    }
+
+    resetOtpRateLimit(verifiedEmail, "email_verification");
+    const verificationProof = signEmailVerificationProof(verifiedEmail, verifiedName);
+    return res.redirect(302, `${targetOrigin}/register?verifiedToken=${encodeURIComponent(verificationProof)}`);
+  } catch (err) {
+    console.error("[Verify Email Link Error]", err.message);
+    return res.redirect(302, `${targetOrigin}/register?verifyError=failed`);
+  }
+});
+
+// Validate a verifiedToken from one-click redirect without consuming it yet
+app.get("/api/auth/verify-session-status", async (req, res) => {
+  try {
+    const token = typeof req.query.token === "string" ? req.query.token.trim() : "";
+    const decoded = await verifyEmailVerificationProof(token);
+    if (!decoded) {
+      return res.status(401).json({ valid: false, error: "Verification session expired or already used." });
+    }
+    return res.json({
+      valid: true,
+      email: decoded.email,
+      fullName: decoded.fullName || "",
+    });
+  } catch (err) {
+    return res.status(401).json({ valid: false, error: "Invalid verification session." });
+  }
+});
+
+// Inline Pre-Registration Email OTP: Verify (Fallback)
 app.post("/api/auth/verify-email-otp", async (req, res) => {
   try {
     const email = typeof req.body.email === "string" ? req.body.email.trim().toLowerCase() : "";
@@ -863,25 +991,34 @@ app.post("/api/auth/verify-email-otp", async (req, res) => {
 
     const pool = await db.getPool();
     let isMatch = false;
+    let verifiedName = "";
 
     if (pool) {
       const [rows] = await db.execute(
-        `SELECT id FROM account_otp_tokens
+        `SELECT id, full_name FROM account_otp_tokens
          WHERE LOWER(email) = ? AND purpose = 'email_verification' AND otp_hash = ?
            AND used_at IS NULL AND expires_at > UTC_TIMESTAMP()
          ORDER BY id DESC LIMIT 1`,
         [email, hashOtpCode(otp)]
       );
       if (rows && rows.length > 0) {
-        await db.execute("UPDATE account_otp_tokens SET used_at = UTC_TIMESTAMP() WHERE id = ?", [rows[0].id]);
-        isMatch = true;
+        const [upd] = await db.execute(
+          "UPDATE account_otp_tokens SET used_at = UTC_TIMESTAMP() WHERE id = ? AND used_at IS NULL",
+          [rows[0].id]
+        );
+        if (upd && upd.affectedRows > 0) {
+          isMatch = true;
+          verifiedName = rows[0].full_name || "";
+        }
       }
     } else {
       const key = `reg:${email}:email_verification`;
       const rec = accountOtpMemory.get(key);
       if (rec && rec.expiresAt > Date.now() && rec.hash === hashOtpCode(otp)) {
         accountOtpMemory.delete(key);
+        if (rec.linkTokenHash) accountOtpMemory.delete(`reg_link:${rec.linkTokenHash}`);
         isMatch = true;
+        verifiedName = rec.fullName || "";
       }
     }
 
@@ -890,15 +1027,17 @@ app.post("/api/auth/verify-email-otp", async (req, res) => {
     }
 
     resetOtpRateLimit(email, "email_verification");
-    const verificationProof = crypto.createHmac("sha256", effectiveJwtSecret).update(`verified:${email}`).digest("hex");
+    const verificationProof = signEmailVerificationProof(email, verifiedName);
 
     return res.json({
       success: true,
       message: "Email verified successfully!",
       verificationProof,
+      email,
+      fullName: verifiedName,
     });
   } catch (err) {
-    console.error("[Verify Email OTP Error]", err);
+    console.error("[Verify Email OTP Error]", err.message);
     return res.status(500).json({ error: "Verification failed. Please try again." });
   }
 });
@@ -924,8 +1063,8 @@ app.post("/api/auth/register", async (req, res) => {
       }
     }
 
-    const expectedProof = crypto.createHmac("sha256", effectiveJwtSecret).update(`verified:${cleanEmail}`).digest("hex");
-    const isPreVerified = Boolean(verificationProof && verificationProof === expectedProof);
+    const verifiedPayload = await verifyEmailVerificationProof(verificationProof, cleanEmail);
+    const isPreVerified = Boolean(verifiedPayload);
 
     const existingUser = await findUserByEmail(cleanEmail);
     if (existingUser) {
@@ -934,13 +1073,16 @@ app.post("/api/auth/register", async (req, res) => {
       }
     }
 
-    // Require email to be verified before creating an account
+    // Require backend-confirmed email verification before creating an account
     if (!isPreVerified) {
       return res.status(400).json({
-        error: "Please verify your email address using the 'Verify' button before creating an account.",
+        error: "Please verify your email address before creating an account.",
         requiresInlineEmailVerification: true,
       });
     }
+
+    // Consume single-use verification proof jti so it cannot be replayed
+    await revokeJti(verifiedPayload.jti, verifiedPayload.exp);
 
     const password_hash = await bcrypt.hash(password, 10);
     const security_pin_hash = securityPin ? await bcrypt.hash(String(securityPin).trim(), 10) : null;
